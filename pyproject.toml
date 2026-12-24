@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ml-eval-audit"
+version = "0.2.0"
+description = "Local integrity gates for grouped ML validation and OOF artifacts."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "CarrotReef"}]
+dependencies = []
+
+[project.scripts]
+ml-eval-audit = "ml_eval_audit.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

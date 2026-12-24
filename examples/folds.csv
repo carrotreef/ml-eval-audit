@@ -1,0 +1,5 @@
+sample_id,group_id,fold
+001,object-a,0
+002,object-a,0
+003,object-b,1
+004,object-c,1

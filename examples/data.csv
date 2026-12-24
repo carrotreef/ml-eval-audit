@@ -1,0 +1,5 @@
+sample_id,group_id,target,feature
+001,object-a,normal,17
+002,object-a,normal,18
+003,object-b,defect,24
+004,object-c,normal,16
