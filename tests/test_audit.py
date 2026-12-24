@@ -97,6 +97,93 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(r["issues"]["manifest_group_leakage"], 1)
 
+    def test_fold_group_counts_cover_leaking_group(self):
+        self.replace(self.manifest, "002,a,0", "002,a,1")
+        _, r = self.checked()
+        self.assertEqual(r["fold_groups"], [1, 3])
+        self.assertEqual(r["groups_in_multiple_folds"], 1)
+
+    def test_oof_reorder_accumulates_findings(self):
+        self.replace(self.manifest, "002,a,0", "002,a,1")
+        self.write(self.oof, [
+            ["fold", "p_defect", "sample_id", "p_normal", "UNEXPECTED_PRIVATE_COLUMN"],
+            ["1", ".1", "009", ".8", "SYNTHETIC_PRIVATE_CELL"],
+            ["1", ".8", "003", ".2", ""],
+            ["0", ".2", "001", ".8", ""],
+            ["1", ".2", "001", "nan", ""],
+        ])
+        result = self.run_cli("check", "--oof", str(self.oof))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("UNEXPECTED_PRIVATE_COLUMN", result.stdout + result.stderr)
+        self.assertNotIn("SYNTHETIC_PRIVATE_CELL", result.stdout + result.stderr)
+        r = json.loads(result.stdout)
+        self.assertEqual(r["header_mismatch_positions"], {"oof": [1, 2, 3, 4, 5]})
+        self.assertEqual(r["issues"], {
+            "manifest_group_leakage": 1, "oof_header_mismatch": 1,
+            "oof_unknown_sample": 1, "oof_bad_sum": 1,
+            "oof_duplicate_sample": 1, "oof_fold_mismatch": 1,
+            "oof_invalid_probability": 1, "missing_from_oof": 2})
+        self.assertAlmostEqual(r["max_abs_sum_error"], .1)
+
+    def test_oof_unparseable_keeps_previous_findings(self):
+        self.replace(self.manifest, "002,a,0", "002,a,1")
+        for body in ("sample_id,fold,p_normal\n001,0,1\n",
+                     "sample_id,fold,p_normal,p_normal,p_defect\n001,0,.8,.8,.2\n",
+                     'sample_id,fold,p_normal,p_defect\n"PRIVATE_INVALID,0,.8,.2\n'):
+            with self.subTest(body=body):
+                self.oof.write_text(body, encoding="utf-8")
+                result = self.run_cli("check", "--oof", str(self.oof))
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                r = json.loads(result.stderr)["partial_report"]
+                self.assertEqual(r["status"], "incomplete")
+                self.assertIn("manifest_group_leakage", r["issues"])
+                self.assertIn("oof_probabilities", r["checks_not_run"])
+                self.assertIsNone(r["max_abs_sum_error"])
+                self.assertNotIn("PRIVATE_INVALID", result.stderr)
+
+    def test_oof_sum_tolerance_and_max(self):
+        self.replace(self.oof, "001,0,.8,.2", "001,0,.8,.2002")
+        code, r = self.checked("--oof", str(self.oof))
+        self.assertEqual(code, 1)
+        self.assertEqual(r["issues"], {"oof_bad_sum": 1})
+        self.assertEqual(r["prob_sum_tol"], 1e-6)
+        self.assertAlmostEqual(r["max_abs_sum_error"], .0002)
+        code, r = self.checked("--oof", str(self.oof), "--prob-sum-tol", ".001")
+        self.assertEqual(code, 0)
+        self.assertEqual(r["prob_sum_tol"], .001)
+        self.assertAlmostEqual(r["max_abs_sum_error"], .0002)
+
+    def test_oof_tol_cannot_accept_nonfinite_or_outside_range(self):
+        self.replace(self.oof, "001,0,.8,.2", "001,0,NaN,.2")
+        self.replace(self.oof, "004,1,.9,.1", "004,1,1.01,-.01")
+        code, r = self.checked("--oof", str(self.oof), "--prob-sum-tol", ".01")
+        self.assertEqual(code, 1)
+        self.assertEqual(r["issues"], {"oof_invalid_probability": 2})
+        self.assertEqual(r["sum_checked_rows"], 3)
+
+    def test_oof_sum_diagnostic_covers_finite_out_of_range_rows(self):
+        self.replace(self.oof, "004,1,.9,.1", "004,1,1.4,.1")
+        self.replace(self.oof, "003,1,.2,.8", "003,1,1e308,1e308")
+        self.replace(self.oof, "001,0,.8,.2", "001,0,NaN,.2")
+        _, r = self.checked("--oof", str(self.oof))
+        self.assertEqual(r["issues"], {"oof_invalid_probability": 3})
+        self.assertEqual(r["sum_checked_rows"], 2)
+        self.assertAlmostEqual(r["max_abs_sum_error"], .5)
+
+    def test_oof_invalid_tolerances(self):
+        for value in ("nan", "inf", "-.001", ".02"):
+            with self.subTest(value=value):
+                r = self.run_cli("check", "--oof", str(self.oof), "--prob-sum-tol", value)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("prob-sum-tol", r.stderr)
+
+    def test_cli_version(self):
+        p = subprocess.run([sys.executable, "-m", "ml_eval_audit", "--version"],
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("0.3.0", p.stdout)
+
     def test_independent_inventory_detects_same_omission_in_both(self):
         self.replace(self.manifest, "004,c,1\n", "")
         self.replace(self.oof, "004,1,.9,.1\n", "")
@@ -159,10 +246,10 @@ class ContractTests(unittest.TestCase):
 
     def test_oof_class_order_rejected(self):
         self.replace(self.oof, "p_normal,p_defect", "p_defect,p_normal")
-        r = self.run_cli("check", "--oof", str(self.oof))
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("class order", r.stderr)
-        self.assertEqual(r.stdout, "")
+        code, r = self.checked("--oof", str(self.oof))
+        self.assertEqual(code, 1)
+        self.assertEqual(r["issues"], {"oof_header_mismatch": 1})
+        self.assertEqual(r["header_mismatch_positions"], {"oof": [3, 4]})
 
     def test_oof_probability_findings(self):
         self.replace(self.oof, "004,1,.9,.1", "004,1,nan,.1")
