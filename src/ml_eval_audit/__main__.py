@@ -4,7 +4,8 @@ import json
 import sys
 from pathlib import Path
 
-from .core import InputError, make_lock, verify
+from . import __version__
+from .core import DEFAULT_PROB_SUM_TOL, InputError, make_lock, verify
 from .submission import audit_submission
 
 
@@ -12,6 +13,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Lock grouped validation inputs and audit OOF or submission artifacts.",
         allow_abbrev=False)
+    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("seal", "check"):
         p = sub.add_parser(command, allow_abbrev=False)
@@ -31,6 +33,9 @@ def main(argv=None):
                         help="explicit ordered probability column names")
     submit.add_argument("--order", choices=("strict", "allow-reorder"),
                         default="strict", help="ID sequence policy")
+    for command in (sub.choices["check"], submit):
+        command.add_argument("--prob-sum-tol", type=float, default=DEFAULT_PROB_SUM_TOL,
+                             help="absolute sum-to-one tolerance (0..0.01; default 1e-6)")
     try:
         args = parser.parse_args(argv)
         if args.command == "seal":
@@ -43,15 +48,19 @@ def main(argv=None):
                 except OSError as exc:
                     raise InputError("lock: cannot create a new file (exists or inaccessible)") from exc
         elif args.command == "check":
-            report = verify(args.data, args.manifest, args.lock, oof=args.oof)
+            report = verify(args.data, args.manifest, args.lock, oof=args.oof,
+                            prob_sum_tol=args.prob_sum_tol)
         else:
             report = audit_submission(args.reference, args.predictions,
                                       args.probability_columns, id_column=args.id_column,
-                                      order=args.order)
+                                      order=args.order, prob_sum_tol=args.prob_sum_tol)
         print(json.dumps(report, sort_keys=True, indent=2))
         return 0 if report["status"] == "pass" else 1
     except InputError as exc:
-        print(json.dumps({"status": "error", "message": str(exc)}), file=sys.stderr)
+        error = {"status": "error", "message": str(exc)}
+        if exc.partial_report is not None:
+            error["partial_report"] = exc.partial_report
+        print(json.dumps(error, sort_keys=True), file=sys.stderr)
         return 2
 
 

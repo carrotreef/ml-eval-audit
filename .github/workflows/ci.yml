@@ -15,7 +15,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install .
+      - run: ml-eval-audit --version
       - run: python -m unittest discover -s tests -v
       - run: ml-eval-audit seal --data examples/data.csv --manifest examples/folds.csv --folds 2 --classes normal defect --lock protocol.lock.json
       - run: ml-eval-audit check --data examples/data.csv --manifest examples/folds.csv --lock protocol.lock.json --oof examples/oof.csv
       - run: ml-eval-audit submission --reference examples/submission_reference.csv --predictions examples/submission.csv --probability-columns p_normal p_defect
+      - run: ml-eval-audit submission --reference examples/submission_reference.csv --predictions examples/submission_reordered.csv --probability-columns p_normal p_defect --order allow-reorder --prob-sum-tol 0.0001

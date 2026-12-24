@@ -1,11 +1,11 @@
 """Verify a final multiclass probability CSV against a reference inventory."""
-import math
-
-from .core import Findings, VERSION, fail_if, read_csv, valid_id
+from .core import (DEFAULT_PROB_SUM_TOL, Findings, InputError, ProbabilityAudit,
+                   VERSION, fail_if, read_csv, valid_id)
 
 
 def audit_submission(reference, predictions, probability_columns, *,
-                     id_column="sample_id", order="strict"):
+                     id_column="sample_id", order="strict",
+                     prob_sum_tol=DEFAULT_PROB_SUM_TOL):
     """Return a JSON-compatible contract report without reading model labels.
 
     The reference is an ID-only CSV or a full explicitly configured template.
@@ -23,11 +23,13 @@ def audit_submission(reference, predictions, probability_columns, *,
             "expected at least two distinct ordered probability columns, excluding the ID")
     fail_if(order not in ("strict", "allow-reorder"), "unsupported ID order policy")
     header = [id_column, *probability_columns]
-    reference_header, reference_rows = read_csv(reference, "reference", [id_column])
-    fail_if(reference_header not in ([id_column], header),
-            "reference: use the ID column only or the exact configured output schema")
-    _, prediction_rows = read_csv(predictions, "predictions", [id_column], exact=header)
+    probability = ProbabilityAudit(prob_sum_tol)
     findings = Findings()
+    reference_header, reference_rows = read_csv(reference, "reference", [id_column])
+    if reference_header != [id_column]:
+        fail_if(not set(header) <= set(reference_header),
+                "reference: required columns missing from full template")
+        findings.header("reference", reference_header, header)
 
     def inventory(rows, name):
         ids = {}
@@ -45,6 +47,38 @@ def audit_submission(reference, predictions, probability_columns, *,
         return ids
 
     expected = inventory(reference_rows, "reference")
+    prediction_rows = None
+    actual = None
+    order_status = "not_checked"
+
+    def report(*, incomplete=False):
+        result = {
+            "status": "incomplete" if incomplete else ("fail" if findings.counts else "pass"),
+            "schema_version": VERSION,
+            "scope": "submission",
+            "order_policy": order,
+            "order_status": order_status,
+            "reference_samples": len(expected),
+            "reference_rows": len(reference_rows),
+            "prediction_samples": len(actual) if actual is not None else None,
+            "prediction_rows": len(prediction_rows) if prediction_rows is not None else None,
+            "probability_columns": len(probability_columns),
+            "issues": dict(sorted(findings.counts.items())),
+            "example_lines": dict(sorted(findings.examples.items())),
+            "header_mismatch_positions": findings.header_mismatch_positions,
+            **probability.report(),
+        }
+        if incomplete:
+            result["checks_not_run"] = ["predictions_schema_order", "predictions_inventory",
+                                        "predictions_id_coverage", "predictions_id_order",
+                                        "predictions_probabilities"]
+        return result
+
+    try:
+        prediction_header, prediction_rows = read_csv(predictions, "predictions", header)
+    except InputError as exc:
+        raise InputError(str(exc), partial_report=report(incomplete=True)) from exc
+    findings.header("predictions", prediction_header, header)
     actual = inventory(prediction_rows, "predictions")
     for key in sorted(expected.keys() - actual.keys(), key=lambda k: expected[k]):
         findings.add("missing_from_predictions", "reference", expected[key])
@@ -53,8 +87,7 @@ def audit_submission(reference, predictions, probability_columns, *,
 
     # Dicts preserve CSV order. If inventory is invalid, report membership/
     # identity failures first; order comparison is not meaningful until fixed.
-    order_status = "not_checked"
-    if not findings.counts:
+    if all(code.endswith("_header_mismatch") for code in findings.counts):
         if order == "allow-reorder":
             order_status = "not_required"
         else:
@@ -65,27 +98,6 @@ def audit_submission(reference, predictions, probability_columns, *,
                     findings.add("predictions_order_mismatch", "predictions", actual[actual_id])
 
     for line, row in prediction_rows:
-        try:
-            probs = [float(row[p]) for p in probability_columns]
-        except ValueError:
-            findings.add("predictions_non_numeric", "predictions", line)
-            continue
-        if not all(math.isfinite(p) and 0 <= p <= 1 for p in probs):
-            findings.add("predictions_invalid_probability", "predictions", line)
-        elif abs(math.fsum(probs) - 1) > 1e-6:
-            findings.add("predictions_bad_sum", "predictions", line)
+        probability.check(findings, "predictions", line, row, probability_columns)
 
-    return {
-        "status": "fail" if findings.counts else "pass",
-        "schema_version": VERSION,
-        "scope": "submission",
-        "order_policy": order,
-        "order_status": order_status,
-        "reference_samples": len(expected),
-        "reference_rows": len(reference_rows),
-        "prediction_samples": len(actual),
-        "prediction_rows": len(prediction_rows),
-        "probability_columns": len(probability_columns),
-        "issues": dict(sorted(findings.counts.items())),
-        "example_lines": dict(sorted(findings.examples.items())),
-    }
+    return report()

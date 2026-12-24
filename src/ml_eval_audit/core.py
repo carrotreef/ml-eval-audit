@@ -7,14 +7,21 @@ import json
 import math
 import re
 from collections import Counter
+from itertools import zip_longest
 from pathlib import Path
 
 VERSION = 1
 PROTOCOL = "ml-eval-audit/grouped-classification-v1"
+DEFAULT_PROB_SUM_TOL = 1e-6
+MAX_PROB_SUM_TOL = 0.01
 
 
 class InputError(ValueError):
-    """Invalid input contract (a message safe for local diagnostic reports)."""
+    """Invalid input contract; partial_report preserves completed checks."""
+
+    def __init__(self, message, *, partial_report=None):
+        super().__init__(message)
+        self.partial_report = partial_report
 
 
 def fail_if(condition, message):
@@ -69,6 +76,14 @@ class Findings:
     def __init__(self):
         self.counts = Counter()
         self.examples = {}
+        self.header_mismatch_positions = {}
+
+    def header(self, source, actual, expected):
+        positions = [i for i, (a, b) in enumerate(zip_longest(actual, expected), 1)
+                     if a != b]
+        if positions:
+            self.add(source + "_header_mismatch", source, 1)
+            self.header_mismatch_positions[source] = positions
 
     def add(self, code, source=None, line=None):
         self.counts[code] += 1
@@ -76,13 +91,55 @@ class Findings:
             self.examples[code].append({"source": source, "line": line})
 
 
-def audit(data, manifest, folds, classes, *, oof=None, lock=None):
+class ProbabilityAudit:
+    """Collect probability findings and max sum error over computable finite rows."""
+
+    def __init__(self, tol):
+        fail_if(type(tol) not in (int, float) or not 0 <= tol <= MAX_PROB_SUM_TOL
+                or not math.isfinite(tol),
+                "prob-sum-tol must be finite and between 0 and 0.01 inclusive")
+        self.tol = tol
+        self.max_error = None
+        self.checked = 0
+
+    def check(self, findings, source, line, row, columns):
+        try:
+            probs = [float(row[column]) for column in columns]
+        except ValueError:
+            findings.add(source + "_non_numeric", source, line)
+            return
+        finite = all(math.isfinite(p) for p in probs)
+        in_range = finite and all(0 <= p <= 1 for p in probs)
+        if not in_range:
+            findings.add(source + "_invalid_probability", source, line)
+        if not finite:
+            return
+        try:
+            error = abs(math.fsum(probs) - 1)
+        except OverflowError:
+            # Large finite invalid values may overflow the sum itself.
+            return
+        if not math.isfinite(error):
+            return
+        self.checked += 1
+        self.max_error = error if self.max_error is None else max(self.max_error, error)
+        if in_range and error > self.tol:
+            findings.add(source + "_bad_sum", source, line)
+
+    def report(self):
+        return {"prob_sum_tol": self.tol, "max_abs_sum_error": self.max_error,
+                "sum_checked_rows": self.checked}
+
+
+def audit(data, manifest, folds, classes, *, oof=None, lock=None,
+          prob_sum_tol=DEFAULT_PROB_SUM_TOL):
     """Return a serializable report; raise InputError for invalid file contracts.
 
     `lock` is an optional protocol produced by :func:`make_lock`. A report with
     status='pass' attests only to the supplied inputs, not to model training.
     """
     validate_config(folds, classes)
+    probability = ProbabilityAudit(prob_sum_tol)
     classes = list(classes)
     if lock is not None:
         validate_lock(lock)
@@ -121,7 +178,9 @@ def audit(data, manifest, folds, classes, *, oof=None, lock=None):
     for sample in sorted(data_by.keys() - manifest_by.keys(), key=lambda k: data_by[k][0]):
         f.add("missing_from_manifest", "data", data_by[sample][0])
     group_to_fold = {}
-    sizes, group_sizes = [0] * folds, [0] * folds
+    group_to_folds = {}
+    sizes = [0] * folds
+    fold_group_sets = [set() for _ in range(folds)]
     assigned = {}
     for sample, (line, row) in manifest_by.items():
         group = row["group_id"]
@@ -135,9 +194,10 @@ def audit(data, manifest, folds, classes, *, oof=None, lock=None):
             continue
         assigned[sample] = fold
         sizes[fold] += 1
+        fold_group_sets[fold].add(group)
+        group_to_folds.setdefault(group, set()).add(fold)
         if group not in group_to_fold:
             group_to_fold[group] = fold
-            group_sizes[fold] += 1
         elif group_to_fold[group] != fold:
             f.add("manifest_group_leakage", "manifest", line)
     if not all(sizes):
@@ -162,11 +222,40 @@ def audit(data, manifest, folds, classes, *, oof=None, lock=None):
                     f.add("lock_" + key + "_changed")
 
     n_predictions = None
+
+    def report(*, incomplete=False):
+        # Keep payload values out of reports; examples are physical line numbers.
+        for entries in f.examples.values():
+            entries.sort(key=lambda x: (x["source"], x["line"]))
+        result = {
+            "status": "incomplete" if incomplete else ("fail" if f.counts else "pass"),
+            "schema_version": VERSION,
+            "scope": "oof" if oof is not None else "preflight",
+            "source_samples": len(data_by), "manifest_samples": len(manifest_by),
+            "groups": len({r["group_id"] for _, r in data_by.values()}),
+            "fold_rows": sizes, "fold_groups": [len(g) for g in fold_group_sets],
+            "groups_in_multiple_folds": sum(len(fs) > 1 for fs in group_to_folds.values()),
+            "oof_samples": n_predictions, "fingerprints": fingerprints,
+            "issues": dict(sorted(f.counts.items())),
+            "example_lines": dict(sorted(f.examples.items())),
+            "header_mismatch_positions": f.header_mismatch_positions,
+            **probability.report(),
+        }
+        if incomplete:
+            result["checks_not_run"] = ["oof_schema_order", "oof_id_coverage",
+                                        "oof_fold_assignments", "oof_probabilities"]
+        return result
+
     if oof is not None:
         oof_headers = ["sample_id", "fold"] + ["p_" + c for c in classes]
-        _, orows = read_csv(oof, "oof", oof_headers, exact=oof_headers)
+        try:
+            actual_header, orows = read_csv(oof, "oof", oof_headers)
+        except InputError as exc:
+            raise InputError(str(exc), partial_report=report(incomplete=True)) from exc
+        f.header("oof", actual_header, oof_headers)
         seen = set()
         for line, row in orows:
+            probability.check(f, "oof", line, row, oof_headers[2:])
             key = row["sample_id"]
             if not valid_id(key):
                 f.add("oof_invalid_identity", "oof", line)
@@ -181,33 +270,11 @@ def audit(data, manifest, folds, classes, *, oof=None, lock=None):
                 f.add("oof_invalid_fold", "oof", line)
             elif key in assigned and assigned[key] != fold:
                 f.add("oof_fold_mismatch", "oof", line)
-            try:
-                probs = [float(row[column]) for column in oof_headers[2:]]
-            except ValueError:
-                f.add("oof_non_numeric", "oof", line)
-                continue
-            if not all(math.isfinite(p) and 0 <= p <= 1 for p in probs):
-                f.add("oof_invalid_probability", "oof", line)
-            elif abs(math.fsum(probs) - 1) > 1e-6:
-                f.add("oof_bad_sum", "oof", line)
         for key in sorted(data_by.keys() - seen, key=lambda k: data_by[k][0]):
             f.add("missing_from_oof", "data", data_by[key][0])
         n_predictions = len(seen)
 
-    # Reordering input rows may move example line numbers. Keep each sample's
-    # payload out of the report and sort example positions for reproducibility.
-    for entries in f.examples.values():
-        entries.sort(key=lambda x: (x["source"], x["line"]))
-    return {
-        "status": "fail" if f.counts else "pass",
-        "schema_version": VERSION,
-        "scope": "oof" if oof is not None else "preflight",
-        "source_samples": len(data_by), "manifest_samples": len(manifest_by),
-        "groups": len({r["group_id"] for _, r in data_by.values()}),
-        "fold_rows": sizes, "fold_groups": group_sizes, "oof_samples": n_predictions,
-        "fingerprints": fingerprints, "issues": dict(sorted(f.counts.items())),
-        "example_lines": dict(sorted(f.examples.items())),
-    }
+    return report()
 
 
 def validate_lock(lock):
@@ -249,10 +316,11 @@ def make_lock(data, manifest, folds, classes):
     return report, protocol
 
 
-def verify(data, manifest, lock, *, oof=None):
+def verify(data, manifest, lock, *, oof=None, prob_sum_tol=DEFAULT_PROB_SUM_TOL):
     """Verify a JSON lock object or a path to a lock against current artifacts."""
     if isinstance(lock, (str, Path)):
         lock = read_lock(lock)
     else:
         validate_lock(lock)
-    return audit(data, manifest, lock["folds"], lock["classes"], oof=oof, lock=lock)
+    return audit(data, manifest, lock["folds"], lock["classes"], oof=oof, lock=lock,
+                 prob_sum_tol=prob_sum_tol)
